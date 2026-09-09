@@ -10,7 +10,7 @@
 //! and model name. Counters are cumulative across flushes; the helpers take the
 //! latest (max) matching data point.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -39,7 +39,7 @@ use switchyard_libsy::{
     StageRouterConfig, Step, TaskClassifierConfig,
 };
 use switchyard_llm_client::{ClientRouter, RunObservation, RunObserver};
-use switchyard_protocol::ModelId;
+use switchyard_protocol::{Category, ModelId};
 use switchyard_protocol::{
     ContentBlock, LlmRequest, LlmResponse, Message, Metadata, Request, Response, Role,
     RoutedLlmClient, ToolCall, ToolResult, Usage, WireFormat,
@@ -585,25 +585,59 @@ async fn run(
     client: Arc<dyn RoutedLlmClient>,
     request: Request,
 ) -> switchyard_libsy::Result<(ModelId, Response)> {
-    switchyard_llm_client::run(algorithm, ClientRouter::single(client), request, None).await
+    switchyard_llm_client::run(
+        algorithm,
+        ClientRouter::single(client),
+        request,
+        HashMap::new(),
+        None,
+    )
+    .await
 }
 
-fn classifier_router(
-    judge_model: &str,
-    efficient_model: &str,
-    capable_model: &str,
-) -> switchyard_libsy::Result<Arc<dyn Algorithm>> {
+fn classifier_router() -> switchyard_libsy::Result<Arc<dyn Algorithm>> {
     Ok(Arc::new(LlmTaskClassifier::new(
         LlmClassifierConfig::Capability {
-            judge_target: ModelId::from(judge_model),
-            efficient_target: ModelId::from(efficient_model),
-            capable_target: ModelId::from(capable_model),
             config: TaskClassifierConfig {
                 base_threshold: 0.5,
                 ..TaskClassifierConfig::default()
             },
         },
     )?))
+}
+
+fn classifier_models(
+    judge_model: &str,
+    efficient_model: &str,
+    capable_model: &str,
+) -> HashMap<Category, Vec<ModelId>> {
+    [
+        (Category::Judge, vec![judge_model.into()]),
+        (Category::Efficient, vec![efficient_model.into()]),
+        (Category::Capable, vec![capable_model.into()]),
+        (
+            Category::Any,
+            vec![efficient_model.into(), capable_model.into()],
+        ),
+    ]
+    .into()
+}
+
+async fn run_classifier(
+    judge_model: &str,
+    efficient_model: &str,
+    capable_model: &str,
+    client: Arc<dyn RoutedLlmClient>,
+    request: Request,
+) -> switchyard_libsy::Result<(ModelId, Response)> {
+    switchyard_llm_client::run(
+        classifier_router()?,
+        ClientRouter::single(client),
+        request,
+        classifier_models(judge_model, efficient_model, capable_model),
+        None,
+    )
+    .await
 }
 
 fn classifier_request() -> Request {
@@ -716,9 +750,6 @@ async fn affinity_keeps_the_algorithm_selection_after_client_fallback()
         efficient_available: AtomicBool::new(false),
     });
     let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-        judge_target: "affinity-fallback-judge".into(),
-        efficient_target: "affinity-fallback-weak".into(),
-        capable_target: "affinity-fallback-strong".into(),
         config: TaskClassifierConfig {
             base_threshold: 0.5,
             classify_trigger: ClassifyTrigger::NewSession,
@@ -731,6 +762,11 @@ async fn affinity_keeps_the_algorithm_selection_after_client_fallback()
         Arc::clone(&router),
         ClientRouter::single(client.clone()),
         request.clone(),
+        classifier_models(
+            "affinity-fallback-judge",
+            "affinity-fallback-weak",
+            "affinity-fallback-strong",
+        ),
         None,
     )
     .await?;
@@ -741,9 +777,18 @@ async fn affinity_keeps_the_algorithm_selection_after_client_fallback()
     );
 
     client.efficient_available.store(true, Ordering::Relaxed);
-    let (selected, second_response) =
-        switchyard_llm_client::run(router, ClientRouter::single(client.clone()), request, None)
-            .await?;
+    let (selected, second_response) = switchyard_llm_client::run(
+        router,
+        ClientRouter::single(client.clone()),
+        request,
+        classifier_models(
+            "affinity-fallback-judge",
+            "affinity-fallback-weak",
+            "affinity-fallback-strong",
+        ),
+        None,
+    )
+    .await?;
     assert_eq!(selected, "affinity-fallback-weak");
     assert_eq!(
         second_response.served_model().map(ModelId::as_str),
@@ -1042,12 +1087,10 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
     let (_, exporter, provider, _, _) = telemetry();
     const STRONG: &str = "obs-stage-strong";
     const WEAK: &str = "obs-stage-weak";
-    let target = |name: &str| name.to_string();
-    let algorithm = Arc::new(StageRouter::new(
-        target(STRONG).into(),
-        target(WEAK).into(),
-        StageRouterConfig::new(PickerMode::EfficientFirst, 0.5),
-    )?) as Arc<dyn Algorithm>;
+    let algorithm = Arc::new(StageRouter::new(StageRouterConfig::new(
+        PickerMode::EfficientFirst,
+        0.5,
+    ))?) as Arc<dyn Algorithm>;
     let request = Request {
         llm_request: LlmRequest {
             model: Some("auto".to_string()),
@@ -1085,7 +1128,22 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
         usage: Usage::default(),
     }) as Arc<dyn RoutedLlmClient>;
 
-    let (selected_model, _) = run(algorithm, client, request).await?;
+    let (selected_model, _) = switchyard_llm_client::run(
+        algorithm,
+        ClientRouter::single(client),
+        request,
+        [
+            (Category::Capable, vec![ModelId::from(STRONG)]),
+            (Category::Efficient, vec![ModelId::from(WEAK)]),
+            (
+                Category::Any,
+                vec![ModelId::from(STRONG), ModelId::from(WEAK)],
+            ),
+        ]
+        .into(),
+        None,
+    )
+    .await?;
     assert_eq!(selected_model, STRONG);
 
     let snapshots = flushed_metrics(exporter, provider);
@@ -1126,6 +1184,7 @@ async fn observed_run_reports_one_successful_routed_call() -> switchyard_libsy::
         algo(ALGO, MODEL),
         ClientRouter::single(client),
         request_with_metadata("observed-session", "observed-correlation"),
+        HashMap::new(),
         Some(observer),
     )
     .await?;
@@ -1299,8 +1358,10 @@ async fn upstream_body_is_redacted_from_the_client_call_span() -> switchyard_lib
         judge_model: JUDGE.into(),
         outcome: JudgeOutcome::CallFailure,
     }) as Arc<dyn RoutedLlmClient>;
-    run(
-        classifier_router(JUDGE, "redaction-weak", "redaction-strong")?,
+    run_classifier(
+        JUDGE,
+        "redaction-weak",
+        "redaction-strong",
         client,
         classifier_request(),
     )
@@ -1333,7 +1394,10 @@ async fn failed_call_records_metrics_without_error_details() -> switchyard_libsy
         name: ALGO.to_string(),
         target: MODEL.into(),
     });
-    let stream = algorithm.run_stream(request_with_metadata("obs-session-2", "obs-corr-2"));
+    let stream = algorithm.run_stream(
+        request_with_metadata("obs-session-2", "obs-corr-2"),
+        HashMap::new(),
+    );
     tokio::pin!(stream);
 
     let mut saw_error_step = false;
@@ -1420,9 +1484,8 @@ async fn classifier_metrics_count_routing_and_answer_calls_once() -> switchyard_
         classifier_delay: Duration::from_millis(60),
         routed_delay: Duration::from_millis(200),
     }) as Arc<dyn RoutedLlmClient>;
-    let router = classifier_router("classifier", "weak", "strong")?;
-
-    let (selected_model, _response) = run(router, client, classifier_request()).await?;
+    let (selected_model, _response) =
+        run_classifier("classifier", "weak", "strong", client, classifier_request()).await?;
 
     assert_eq!(selected_model, "weak");
 
@@ -1521,8 +1584,10 @@ async fn classifier_fail_open_records_each_failure_stage() -> switchyard_libsy::
             judge_model: judge_model.into(),
             outcome,
         }) as Arc<dyn RoutedLlmClient>;
-        run(
-            classifier_router(judge_model, "fo-weak", "fo-strong")?,
+        run_classifier(
+            judge_model,
+            "fo-weak",
+            "fo-strong",
             client,
             classifier_request(),
         )
@@ -1564,7 +1629,10 @@ async fn in_flight_gauge_reads_a_run_parked_on_an_unanswered_routing_call()
         name: ALGO.to_string(),
         target: MODEL.into(),
     });
-    let stream = algorithm.run_stream(request_with_metadata("obs-session-if", "obs-corr-if"));
+    let stream = algorithm.run_stream(
+        request_with_metadata("obs-session-if", "obs-corr-if"),
+        HashMap::new(),
+    );
     tokio::pin!(stream);
     let attributes = [("algorithm", ALGO)];
 
@@ -1619,7 +1687,10 @@ async fn in_flight_gauge_clears_when_a_run_is_abandoned() -> switchyard_libsy::R
     // disconnected client abandons a run. The run task is aborted mid-await and never
     // reaches the code that follows it, so only a drop can return the count.
     {
-        let stream = algorithm.run_stream(request_with_metadata("obs-session-ab", "obs-corr-ab"));
+        let stream = algorithm.run_stream(
+            request_with_metadata("obs-session-ab", "obs-corr-ab"),
+            HashMap::new(),
+        );
         tokio::pin!(stream);
         let Some(Ok(Step::CallModel(_call))) = stream.next().await else {
             return Err(test_error("expected an offloaded routing call"));

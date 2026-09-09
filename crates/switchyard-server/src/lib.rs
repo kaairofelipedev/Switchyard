@@ -13,7 +13,7 @@ mod sse;
 mod stats;
 mod usage_metrics;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
@@ -194,6 +194,7 @@ impl ServerState {
                         None,
                         None,
                         Vec::new(),
+                        HashMap::new(),
                     ),
                 )
             })
@@ -725,7 +726,8 @@ async fn decision(
         .as_deref()
         .map(ModelId::from)
         .unwrap_or_default();
-    let mut outcome = match route.decide(request).await {
+
+    let mut outcome = match route.decide(request, route.models()).await {
         Ok(outcome) => outcome,
         Err(error) => return runner_error(error),
     };
@@ -1031,7 +1033,8 @@ async fn handle_llm_request(
         state.stats.clone(),
         state.routing_log.clone().zip(routing_log_context.clone()),
     );
-    let output = match route.execute(request, Some(observer)).await {
+
+    let output = match route.execute(request, route.models(), Some(observer)).await {
         Ok(output) => output,
         Err(error) => return runner_error(error),
     };

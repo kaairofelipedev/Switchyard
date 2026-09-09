@@ -200,7 +200,7 @@ impl SwitchyardRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(observation);
         });
-        match route.execute(request, Some(observer)).await {
+        match route.execute(request, route.models(), Some(observer)).await {
             Ok(output) => {
                 self.emit_observations(&mut events, take_observations(&observations), &metadata);
                 let served_model = output.response.served_model().map(|model| model.as_str());
@@ -749,6 +749,7 @@ mod tests {
             None,
             None,
             Vec::new(),
+            HashMap::new(),
         );
         SwitchyardRuntime {
             runner: Runner::new(vec![(ModelId::from(model), route)]),

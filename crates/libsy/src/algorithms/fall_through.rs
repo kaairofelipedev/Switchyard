@@ -26,11 +26,11 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::core::algorithm::{self, Algorithm, Driver};
+use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::{LibsyError, Result, RoutingOutcome};
-use switchyard_protocol::{ModelId, Request, Response};
+use switchyard_protocol::{Category, ModelId, Request, Response};
 
 struct SessionState<S> {
     state: Arc<AsyncMutex<S>>,
@@ -96,19 +96,17 @@ pub struct FallThrough<S = ()> {
     name: String,
     processors: Vec<Arc<dyn Processor<S>>>,
     classifiers: Vec<Arc<dyn Classifier<S>>>,
-    targets: Vec<ModelId>,
     session_states: Option<Arc<SessionStates<S>>>,
     cleanup_started: Once,
 }
 
 impl FallThrough<()> {
     /// Creates an empty stateless router.
-    pub fn new(targets: Vec<ModelId>) -> Self {
+    pub fn new(_targets: Vec<ModelId>) -> Self {
         Self {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
-            targets,
             session_states: None,
             cleanup_started: Once::new(),
         }
@@ -120,12 +118,11 @@ where
     S: Default + Send + 'static,
 {
     /// Creates a router that retains one private `S` per session.
-    pub fn new_with_state(targets: Vec<ModelId>) -> Self {
+    pub fn new_with_state(_targets: Vec<ModelId>) -> Self {
         Self {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
-            targets,
             session_states: Some(Arc::new(Mutex::new(HashMap::new()))),
             cleanup_started: Once::new(),
         }
@@ -199,7 +196,13 @@ where
         match served {
             Some(response) => Ok(RoutingOutcome::answered(target, request, response)),
             None => {
-                let fallback_models = self.fallbacks(&target);
+                // Every configured target other than the selection, in fallback order.
+                let fallback_models: Vec<ModelId> = driver
+                    .models_for(Category::Any)
+                    .iter()
+                    .filter(|candidate| **candidate != target)
+                    .cloned()
+                    .collect();
                 Ok(RoutingOutcome::route_to(target, fallback_models, request))
             }
         }
@@ -210,15 +213,6 @@ where
         if let Some(states) = &self.session_states {
             states.lock().remove(session);
         }
-    }
-
-    /// Every configured target other than the selection, in fallback order.
-    fn fallbacks(&self, target: &ModelId) -> Vec<ModelId> {
-        self.targets
-            .iter()
-            .filter(|candidate| *candidate != target)
-            .cloned()
-            .collect()
     }
 
     /// Returns this request's retained state without holding the registry lock.
@@ -270,7 +264,6 @@ where
         };
 
         // 3. Resolve the target and log the choice.
-        algorithm::ensure_model_is_target(&self.targets, &score.target)?;
         let target = score.target.clone();
         tracing::info!(algorithm=self.name, target=%score.target, confidence=score.confidence, "Model selected");
 
@@ -341,8 +334,6 @@ mod tests {
     use super::*;
     use crate::algorithms::util::prompts;
     use crate::core::classifier::Classification;
-    use crate::{SystemPromptProcessor, TargetPrompts};
-
     use crate::core::testing::{Serve, echo, reply, test_drive};
     use switchyard_protocol::{LlmRequest, Message, Metadata, Role, completion_text, text_request};
 
@@ -368,93 +359,10 @@ mod tests {
         }
     }
 
-    const CAPABLE_PROMPT: &str = "diagnose before you edit";
-    const EFFICIENT_PROMPT: &str = "follow the settled plan";
     const NOTE: &str = "the previous model was stalling";
-
-    /// One model call as the prompt and note tests observe it.
-    #[derive(Clone, Debug, Default)]
-    struct RecordedCall {
-        target: String,
-        messages: Vec<String>,
-        instructions: Vec<String>,
-    }
-
-    /// Captures the prompt-bearing request that reached the selected target.
-    #[derive(Default)]
-    struct PromptRecorder(Mutex<Option<RecordedCall>>);
-
-    impl PromptRecorder {
-        fn serve(self: &Arc<Self>) -> impl Serve {
-            let recorder = Arc::clone(self);
-            move |target: ModelId, request: Request| {
-                let recorder = Arc::clone(&recorder);
-                async move {
-                    *recorder.0.lock() = Some(RecordedCall {
-                        target: target.to_string(),
-                        messages: request
-                            .llm_request
-                            .messages
-                            .iter()
-                            .filter_map(|message| message.text_content("|"))
-                            .collect(),
-                        instructions: request
-                            .llm_request
-                            .instructions
-                            .iter()
-                            .filter_map(|block| block.content.iter().find_map(text_of))
-                            .collect(),
-                    });
-                    Ok(reply(target))
-                }
-            }
-        }
-    }
-
-    fn text_of(block: &switchyard_protocol::ContentBlock) -> Option<String> {
-        match block {
-            switchyard_protocol::ContentBlock::Text { text } => Some(text.clone()),
-            _ => None,
-        }
-    }
 
     fn target_set(names: &[&str]) -> Vec<ModelId> {
         names.iter().map(|name| ModelId::from(*name)).collect()
-    }
-
-    fn target_prompts() -> TargetPrompts {
-        TargetPrompts::default()
-            .with("capable", CAPABLE_PROMPT)
-            .with("efficient", EFFICIENT_PROMPT)
-    }
-
-    /// Routes one turn on a prompt test cascade and returns the recorded model call.
-    async fn routed_prompt_call(
-        recorder: &Arc<PromptRecorder>,
-        router: FallThrough,
-    ) -> Result<RecordedCall> {
-        test_drive(
-            Arc::new(router),
-            Request {
-                llm_request: text_request(Some("auto".to_string()), "fix the build"),
-                raw_request: None,
-                metadata: None,
-            },
-            recorder.serve(),
-        )
-        .await?;
-        let call = recorder.0.lock().take();
-        match call {
-            Some(call) => Ok(call),
-            None => panic!("the model was never called"),
-        }
-    }
-
-    /// A prompt cascade that always routes to `target`.
-    fn prompt_router(target: &str, prompts: TargetPrompts) -> FallThrough {
-        FallThrough::new(target_set(&["capable", "efficient"]))
-            .with_processor(Arc::new(SystemPromptProcessor::new(prompts)))
-            .with_classifier(Arc::new(DefaultTarget::new(target)))
     }
 
     /// A classifier that emits fixed scores (empty = abstain).
@@ -547,64 +455,6 @@ mod tests {
     // --- tests -------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn each_target_gets_its_own_prompt() -> Result<()> {
-        for (target, expected) in [("capable", CAPABLE_PROMPT), ("efficient", EFFICIENT_PROMPT)] {
-            let recorder = Arc::new(PromptRecorder::default());
-            let call =
-                routed_prompt_call(&recorder, prompt_router(target, target_prompts())).await?;
-            assert_eq!(call.target, target);
-            assert_eq!(call.instructions, vec![expected.to_string()]);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_target_with_no_prompt_is_left_untouched() -> Result<()> {
-        let recorder = Arc::new(PromptRecorder::default());
-        let only_capable = TargetPrompts::default().with("capable", CAPABLE_PROMPT);
-
-        let call = routed_prompt_call(&recorder, prompt_router("efficient", only_capable)).await?;
-
-        assert!(
-            call.instructions.is_empty(),
-            "one target's prompt must not leak onto another: {:?}",
-            call.instructions
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_prompt_follows_the_target_whichever_classifier_picked_it() -> Result<()> {
-        // The first classifier abstains, so the second decides; the prompt follows the
-        // target the cascade settled on rather than the classifier that named it.
-        struct Abstains;
-
-        #[async_trait]
-        impl Classifier for Abstains {
-            async fn score(
-                &self,
-                _state: &mut (),
-                _request: &mut Request,
-                _driver: Option<&Driver>,
-            ) -> Result<(Classification, Option<Response>)> {
-                Ok((Classification::Ambiguous(Vec::new()), None))
-            }
-        }
-
-        let recorder = Arc::new(PromptRecorder::default());
-        let router = FallThrough::new(target_set(&["capable", "efficient"]))
-            .with_processor(Arc::new(SystemPromptProcessor::new(target_prompts())))
-            .with_classifier(Arc::new(Abstains))
-            .with_classifier(Arc::new(DefaultTarget::new("capable")));
-
-        let call = routed_prompt_call(&recorder, router).await?;
-
-        assert_eq!(call.target, "capable");
-        assert_eq!(call.instructions, vec![CAPABLE_PROMPT.to_string()]);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_note_reaches_the_model_in_the_conversation() -> Result<()> {
         // Appends a note to every outbound request, the way a router would on a turn it
         // wants to explain.
@@ -620,15 +470,37 @@ mod tests {
             }
         }
 
-        let recorder = Arc::new(PromptRecorder::default());
+        let captured = Arc::new(Mutex::new(None));
         let router = FallThrough::new(target_set(&["capable", "efficient"]))
             .with_processor(Arc::new(Noting))
             .with_classifier(Arc::new(DefaultTarget::new("capable")));
 
-        let call = routed_prompt_call(&recorder, router).await?;
+        test_drive(
+            Arc::new(router),
+            Request {
+                llm_request: text_request(Some("auto".to_string()), "fix the build"),
+                raw_request: None,
+                metadata: None,
+            },
+            capturing(Arc::clone(&captured)),
+        )
+        .await?;
+        let request = captured
+            .lock()
+            .take()
+            .ok_or_else(|| LibsyError::external("test", TestError("the model was never called")))?;
+        let messages: Vec<String> = request
+            .llm_request
+            .messages
+            .iter()
+            .filter_map(|message| message.text_content("|"))
+            .collect();
 
-        assert_eq!(call.messages, vec![format!("fix the build|{NOTE}")]);
-        assert!(call.instructions.is_empty(), "a note is not an instruction");
+        assert_eq!(messages, vec![format!("fix the build|{NOTE}")]);
+        assert!(
+            request.llm_request.instructions.is_empty(),
+            "a note is not an instruction"
+        );
         Ok(())
     }
 
@@ -637,10 +509,11 @@ mod tests {
         use futures::StreamExt;
 
         let router = Arc::new(
-            FallThrough::<()>::new(target_set(&["weak", "mid", "strong"]))
-                .with_classifier(fixed(vec![score("mid", 0.9)])),
+            FallThrough::<()>::new(vec![]).with_classifier(fixed(vec![score("mid", 0.9)])),
         );
-        let stream = router.run_stream(request());
+
+        let models = Category::to_map(Category::Any, &["weak", "mid", "strong"]);
+        let stream = router.run_stream(request(), models);
         tokio::pin!(stream);
         while let Some(step) = stream.next().await {
             if let crate::Step::Done(outcome) = step? {

@@ -15,7 +15,7 @@ use switchyard_llm_client::{
     AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
     TranslatingLlmClient,
 };
-use switchyard_protocol::{ModelId, RoutedLlmClient, WireFormat};
+use switchyard_protocol::{Category, ModelId, RoutedLlmClient, WireFormat};
 
 use crate::{
     AlgorithmSpec, AuxiliaryTarget, CallerAuthKind, DecisionTarget, ModelCapabilities, Route,
@@ -208,6 +208,25 @@ impl DeploymentConfig {
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
+            let models = config
+                .algorithm
+                .runtime_model_names(route_name)
+                .map_err(|error| RunnerError::configuration_source(error.to_string(), error))?
+                .into_iter()
+                .map(|(category, names)| {
+                    let models = names
+                        .into_iter()
+                        .map(|name| {
+                            targets.get(&name).cloned().ok_or_else(|| {
+                                RunnerError::configuration(format!(
+                                    "route references unknown target {name}"
+                                ))
+                            })
+                        })
+                        .collect::<RunnerResult<Vec<_>>>()?;
+                    Ok((category, models))
+                })
+                .collect::<RunnerResult<HashMap<Category, Vec<ModelId>>>>()?;
             let route = Route::new(
                 algorithm,
                 route_clients,
@@ -216,6 +235,7 @@ impl DeploymentConfig {
                 anthropic_auxiliary_target,
                 responses_auxiliary_target,
                 decision_targets,
+                models,
             );
             routes.push((config.id.clone(), route));
         }
@@ -698,7 +718,20 @@ target = "weak"
     fn public_runner_from_toml_builds_a_deployment() -> RunnerResult<()> {
         let runner = Runner::from_toml(VALID_CONFIG)?;
 
-        assert!(runner.route("switchyard/classifier").is_some());
+        let classifier = runner
+            .route("switchyard/classifier")
+            .expect("classifier route should exist");
+        let models = classifier.models();
+        assert_eq!(
+            models[&Category::Judge],
+            [ModelId::from("classifier/model")]
+        );
+        assert_eq!(models[&Category::Efficient], [ModelId::from("weak/model")]);
+        assert_eq!(models[&Category::Capable], [ModelId::from("strong/model")]);
+        assert_eq!(
+            models[&Category::Any],
+            [ModelId::from("weak/model"), ModelId::from("strong/model")]
+        );
         assert!(runner.route("switchyard/passthrough").is_some());
         Ok(())
     }
@@ -716,11 +749,10 @@ target = "weak"
         configured.push_str(
             r#"type = "llm_classifier"
 mode = "custom"
-classifier_target = "classifier"
-targets = ["strong", "weak"]
-default_target = "weak"
+models = { judge = ["classifier"], capable = ["strong"], efficient = ["weak"], any = ["strong", "weak"] }
+default_target = "efficient"
 prompt = "Select a target for this delegated task."
-response_schema = '{"type":"object","properties":{"target":{"type":"string","enum":["strong","weak"]}},"required":["target"],"additionalProperties":false}'
+response_schema = '{"type":"object","properties":{"target":{"type":"string","enum":["capable","efficient"]}},"required":["target"],"additionalProperties":false}'
 policy = { type = "target_selector", selector = "/target" }
 classify_trigger = "new_session""#,
         );
@@ -1060,20 +1092,6 @@ classifier_magic = true
                     "targets = [\"strong\", \"missing\"]",
                 ),
                 "unknown target missing",
-            ),
-            (
-                VALID_CONFIG.replace(
-                    "targets = [\"strong\", \"weak\"]",
-                    "targets = [\"strong\", \"strong\"]",
-                ),
-                "random targets must be unique",
-            ),
-            (
-                VALID_CONFIG.replace(
-                    "targets = [\"strong\", \"weak\"]",
-                    "targets = [\"strong\", \"weak\"]\nweights = [1]",
-                ),
-                "expected 2 weights, got 1",
             ),
             (
                 VALID_CONFIG.replace(

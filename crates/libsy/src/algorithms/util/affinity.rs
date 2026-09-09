@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::Deserialize;
-use switchyard_protocol::{ContentBlock, Message, ModelId, Request, Role};
+use switchyard_protocol::{Category, ContentBlock, Message, ModelId, Request, Role};
 
 use crate::core::algorithm::{Driver, RoutingIdentity};
 use crate::core::classifier::{Classification, Classifier, Score};
@@ -242,17 +242,27 @@ where
         if self.release_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
             return Ok((Classification::Scores(Vec::new()), None));
         }
-        let assigned = self.assignments.lock().get(&key).cloned();
+        let mut assignments = self.assignments.lock();
+        let assigned = assignments.get(&key).cloned();
         if assigned.is_some()
             && let Some(driver) = driver
         {
             driver.set_evidence(serde_json::json!({"source": "retained"}));
         }
+        let assigned = match (assigned.as_ref(), driver) {
+            (Some(target), Some(driver)) if !driver.models_for(Category::Any).contains(target) => {
+                if assigned.as_ref() == Some(target) {
+                    assignments.remove(&key);
+                }
+                None
+            }
+            (assigned, _) => assigned,
+        };
         Ok((
             Classification::Scores(match assigned {
                 Some(target) => vec![Score {
                     confidence: 1.0,
-                    target,
+                    target: target.clone(),
                 }],
                 None => Vec::new(),
             }),

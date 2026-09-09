@@ -3,13 +3,13 @@
 
 //! One configured algorithm and the clients that serve its targets.
 
-use std::error::Error;
 use std::sync::Arc;
+use std::{collections::HashMap, error::Error};
 
 use libsy::{Algorithm, LibsyError, RoutingOutcome};
 use serde_json::Value;
 use switchyard_llm_client::{AuxiliaryOperation, ClientRouter, RunObserver, TranslatingLlmClient};
-use switchyard_protocol::{LlmClientError, ModelId, Request, Response, WireFormat};
+use switchyard_protocol::{Category, LlmClientError, ModelId, Request, Response, WireFormat};
 use thiserror::Error;
 
 use crate::DecisionTarget;
@@ -125,6 +125,7 @@ pub struct Route {
     anthropic_auxiliary_target: Option<AuxiliaryTarget>,
     responses_auxiliary_target: Option<AuxiliaryTarget>,
     decision_targets: Vec<DecisionTarget>,
+    models: HashMap<Category, Vec<ModelId>>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -135,6 +136,7 @@ pub struct RunOutput {
 
 impl Route {
     /// Creates a fully configured execution route.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         algorithm: Arc<dyn Algorithm>,
         clients: ClientRouter,
@@ -143,6 +145,7 @@ impl Route {
         anthropic_auxiliary_target: Option<AuxiliaryTarget>,
         responses_auxiliary_target: Option<AuxiliaryTarget>,
         decision_targets: Vec<DecisionTarget>,
+        models: HashMap<Category, Vec<ModelId>>,
     ) -> Self {
         Self {
             algorithm,
@@ -152,6 +155,7 @@ impl Route {
             anthropic_auxiliary_target,
             responses_auxiliary_target,
             decision_targets,
+            models,
         }
     }
 
@@ -178,6 +182,11 @@ impl Route {
             .cloned()
     }
 
+    /// Returns the models grouped for one algorithm execution.
+    pub fn models(&self) -> HashMap<Category, Vec<ModelId>> {
+        self.models.clone()
+    }
+
     /// Rejects a caller format incompatible with forwarded credentials.
     pub fn check_caller_format(&self, input_format: WireFormat) -> Result<(), RunnerError> {
         if let Some(kind) = self.caller_auth
@@ -192,12 +201,14 @@ impl Route {
     pub async fn execute(
         &self,
         request: Request,
+        models: HashMap<Category, Vec<ModelId>>,
         observer: Option<RunObserver>,
     ) -> Result<RunOutput, RunnerError> {
         let (selected_model, response) = switchyard_llm_client::run(
             Arc::clone(&self.algorithm),
             self.clients.clone(),
             request,
+            models,
             observer,
         )
         .await?;
@@ -208,10 +219,19 @@ impl Route {
     }
 
     /// Completes routing-time calls without serving a post-routing completion.
-    pub async fn decide(&self, request: Request) -> Result<RoutingOutcome, RunnerError> {
-        switchyard_llm_client::decide(Arc::clone(&self.algorithm), self.clients.clone(), request)
-            .await
-            .map_err(Into::into)
+    pub async fn decide(
+        &self,
+        request: Request,
+        models: HashMap<Category, Vec<ModelId>>,
+    ) -> Result<RoutingOutcome, RunnerError> {
+        switchyard_llm_client::decide(
+            Arc::clone(&self.algorithm),
+            self.clients.clone(),
+            request,
+            models,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     /// Executes a model-bearing provider operation through a compatible target.

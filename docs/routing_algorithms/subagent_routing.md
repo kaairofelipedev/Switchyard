@@ -39,16 +39,15 @@ reasoning = true
 [routes.agent.subagents]
 type = "llm_classifier"
 mode = "custom"
-classifier_target = "classifier"
-targets = ["worker", "reviewer"]
-default_target = "worker"
+models = { judge = ["classifier"], capable = ["reviewer"], efficient = ["worker"], any = ["worker", "reviewer"] }
+default_target = "efficient"
 classify_trigger = "new_session"
 max_output_tokens = 64
 prompt = """
 Select exactly one target for the delegated task.
 
-- Select "reviewer" for code review, critique, auditing, or correctness analysis.
-- Select "worker" for implementation, research, explanation, and other delegated work.
+- Select "capable" for code review, critique, auditing, or correctness analysis.
+- Select "efficient" for implementation, research, explanation, and other delegated work.
 
 Return only JSON matching the response schema.
 """
@@ -56,7 +55,7 @@ response_schema = '''
 {
   "type": "object",
   "properties": {
-    "target": {"type": "string", "enum": ["worker", "reviewer"]}
+    "target": {"type": "string", "enum": ["capable", "efficient"]}
   },
   "required": ["target"],
   "additionalProperties": false

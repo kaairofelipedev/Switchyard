@@ -7,6 +7,7 @@
 //! *which* target delegated work belongs on, affinity decides *how long* that decision
 //! lives.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,9 +18,10 @@ use super::util::subagent::SubagentOverride;
 use crate::Result;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::{Classification, Classifier, Score};
-use crate::core::testing::{echo, test_drive};
+use crate::core::testing::{echo, test_drive_with_models};
 use switchyard_protocol::{
-    Metadata, ModelId, Request, Response, completion_text, slice_to_header_map, text_request,
+    Category, Metadata, ModelId, Request, Response, completion_text, slice_to_header_map,
+    text_request,
 };
 
 /// The cascade's terminal classifier: always picks the orchestrator.
@@ -73,7 +75,9 @@ fn router() -> Arc<FallThrough> {
 
 /// Runs one turn, returning the target that served it.
 async fn turn(router: &Arc<FallThrough>, headers: &[(&str, &str)]) -> Result<String> {
-    let (_, response) = test_drive(router.clone(), request(headers), echo()).await?;
+    let models = HashMap::from([(Category::Any, targets())]);
+    let (_, response) =
+        test_drive_with_models(router.clone(), request(headers), models, echo()).await?;
     Ok(response
         .llm_response
         .as_agg()
